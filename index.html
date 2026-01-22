@@ -1,0 +1,802 @@
+<!doctype html>
+<html lang="pt-br">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>Importador CSV → Supabase</title>
+  <style>
+    body { font-family: Arial, sans-serif; background:#0b0f14; color:#e8eef6; margin:0; }
+    .wrap { max-width: 1100px; margin: 24px auto; padding: 16px; }
+    .card { background:#111827; border:1px solid #223047; border-radius:12px; padding:16px; margin-bottom:16px; }
+    h1 { font-size: 20px; margin: 0 0 12px; }
+    label { display:block; font-size: 12px; color:#b9c3d3; margin: 10px 0 6px; }
+    input, select, button, textarea {
+      width: 100%; padding: 10px; border-radius:10px; border:1px solid #2a3a55;
+      background:#0b1220; color:#e8eef6; outline:none;
+    }
+    textarea { min-height: 110px; font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; }
+    .row { display:flex; gap:12px; flex-wrap:wrap; }
+    .col { flex:1; min-width: 260px; }
+    button { cursor:pointer; font-weight:700; }
+    button.primary { background:#1f6feb; border-color:#1f6feb; }
+    button.danger { background:#ef4444; border-color:#ef4444; }
+    button:disabled { opacity:.5; cursor:not-allowed; }
+    .small { font-size:12px; color:#b9c3d3; margin-top:8px; }
+    table { width:100%; border-collapse: collapse; margin-top:10px; }
+    th, td { border-bottom:1px solid #223047; padding:8px; text-align:left; font-size: 12px; }
+    th { color:#b9c3d3; font-weight:700; }
+    .pill { display:inline-block; padding:4px 8px; border-radius:999px; background:#0b1220; border:1px solid #2a3a55; font-size: 12px;}
+    .ok { color:#86efac; }
+    .warn { color:#fde68a; }
+    .bad { color:#fca5a5; }
+    .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <div class="card">
+      <h1>Importador CSV → Supabase (auto-map + limpar e reenviar)</h1>
+
+      <div class="row">
+        <div class="col">
+          <label>SUPABASE URL</label>
+          <input id="supabaseUrl" placeholder="https://xxxx.supabase.co" />
+        </div>
+        <div class="col">
+          <label>SUPABASE ANON KEY</label>
+          <input id="supabaseAnonKey" placeholder="eyJhbGciOi..." />
+        </div>
+      </div>
+
+      <div class="row">
+        <div class="col">
+          <button class="primary" id="btnConnect">Conectar e listar tabelas permitidas</button>
+          <div class="small">Usa <span class="mono">app_list_tables()</span> (whitelist).</div>
+        </div>
+        <div class="col">
+          <label>Tabela</label>
+          <select id="tableSelect" disabled>
+            <option value="">— selecione —</option>
+          </select>
+          <button id="btnLoadColumns" disabled style="margin-top:10px;">Carregar colunas da tabela</button>
+          <div class="small">Usa <span class="mono">app_list_columns(tabela)</span>.</div>
+        </div>
+      </div>
+    </div>
+
+    <div class="card">
+      <h1>Arquivo CSV</h1>
+      <div class="row">
+        <div class="col">
+          <label>Selecionar CSV</label>
+          <input type="file" id="fileInput" accept=".csv" />
+          <div class="small">Separador pode ser <b>;</b> ou <b>,</b>. Cabeçalho pode ter espaços/acentos/pontos — o app normaliza.</div>
+        </div>
+        <div class="col">
+          <button class="primary" id="btnParse" disabled>Carregar CSV + Auto-mapear</button>
+          <button id="btnPreview" disabled style="margin-top:10px;">Ver preview</button>
+        </div>
+      </div>
+
+      <div id="mappingArea" class="small"></div>
+      <div id="previewArea"></div>
+    </div>
+
+    <div class="card">
+      <h1>Enviar para o banco</h1>
+      <div class="row">
+        <div class="col">
+          <button class="danger" id="btnReplace" disabled>Limpar tabela e enviar novos dados</button>
+          <div class="small">
+            1) <span class="mono">app_truncate_table(tabela)</span><br/>
+            2) <span class="mono">insert</span> em lote
+          </div>
+          <button class="danger" id="btnTruncateOnly" disabled style="margin-top:10px;">Apenas limpar tabela (remover todas as linhas)</button>
+          <div class="small">
+            Usa <span class="mono">app_truncate_table(tabela)</span> apenas
+          </div>
+        </div>
+        <div class="col">
+          <label>Logs</label>
+          <textarea id="log" readonly></textarea>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
+  <script src="https://cdn.jsdelivr.net/npm/papaparse@5.4.1/papaparse.min.js"></script>
+
+  <script>
+    (function() {
+      'use strict';
+      let supabase = null;
+
+    // colunas do banco (nome + tipo)
+    let dbCols = []; // [{name, type}]
+
+    // dados
+    let parsedRows = [];
+    let mappedRows = [];
+    let currentTable = "";
+    let currentMap = {}; // armazena o mapeamento atual
+
+    const $ = (id) => document.getElementById(id);
+
+    function log(msg) {
+      const area = $("log");
+      area.value += (area.value ? "\n" : "") + msg;
+      area.scrollTop = area.scrollHeight;
+    }
+
+    function normalizeHeader(s) {
+      return String(s ?? "")
+        .trim()
+        .toLowerCase()
+        .normalize("NFD").replace(/[\u0300-\u036f]/g, "")
+        .replace(/[^\w]+/g, "_")
+        .replace(/^_+|_+$/g, "")
+        .replace(/_+/g, "_");
+    }
+
+    function isValidDate(year, month, day) {
+      // Valida se a data é realmente válida
+      if (!year || !month || !day) return false;
+      const y = parseInt(year, 10);
+      const m = parseInt(month, 10);
+      const d = parseInt(day, 10);
+      
+      if (isNaN(y) || isNaN(m) || isNaN(d)) return false;
+      if (m < 1 || m > 12) return false;
+      if (d < 1 || d > 31) return false;
+      
+      // Cria um objeto Date para validar (mês é 0-indexed)
+      const date = new Date(y, m - 1, d);
+      return date.getFullYear() === y && 
+             date.getMonth() === m - 1 && 
+             date.getDate() === d;
+    }
+
+    function parseFlexibleDate(v) {
+      if (v === null || v === undefined) return null;
+      const s = String(v).trim();
+      if (!s || s === "00/00/0000" || s === "0000-00-00" || s === "1900-01-00") return null;
+
+      // yyyy-mm-dd
+      const isoMatch = s.match(/^(\d{4})-(\d{2})-(\d{2})$/);
+      if (isoMatch) {
+        const [, yyyy, mm, dd] = isoMatch;
+        if (isValidDate(yyyy, mm, dd)) {
+          return `${yyyy}-${mm}-${dd}`;
+        }
+        return null; // data inválida
+      }
+
+      // dd/mm/yyyy or dd-mm-yyyy
+      const m = s.match(/^(\d{1,2})[\/\-](\d{1,2})[\/\-](\d{4})$/);
+      if (m) {
+        const [, dd, mm, yyyy] = m;
+        const day = dd.padStart(2, "0");
+        const month = mm.padStart(2, "0");
+        
+        // Valida antes de retornar
+        if (isValidDate(yyyy, month, day)) {
+          return `${yyyy}-${month}-${day}`;
+        }
+        return null; // data inválida
+      }
+
+      // Tenta parsear como Date object (para outros formatos)
+      const dateObj = new Date(s);
+      if (!isNaN(dateObj.getTime())) {
+        const year = dateObj.getFullYear();
+        const month = String(dateObj.getMonth() + 1).padStart(2, "0");
+        const day = String(dateObj.getDate()).padStart(2, "0");
+        // Valida novamente
+        if (isValidDate(year, month, day)) {
+          return `${year}-${month}-${day}`;
+        }
+      }
+
+      return null; // se não reconheceu ou é inválida, retorna null
+    }
+
+    function parseIntSafe(v) {
+      if (v === null || v === undefined) return null;
+      const s = String(v).trim();
+      if (!s) return null;
+      const cleaned = s.replace(/[^\d\-]/g, "");
+      if (!cleaned) return null;
+      const n = Number(cleaned);
+      return Number.isFinite(n) ? n : null;
+    }
+
+    function coerceValue(value, pgType) {
+      if (value === "" || value === undefined) return null;
+      if (value === null) return null;
+
+      // PapaParse retorna strings na maioria dos casos
+      const t = (pgType || "").toLowerCase();
+      const strValue = String(value).trim();
+
+      // Trata datas
+      if (t.includes("date") || t.includes("timestamp")) {
+        // Remove valores conhecidos como inválidos
+        if (strValue === "00/00/0000" || 
+            strValue === "0000-00-00" || 
+            strValue === "1900-01-00" ||
+            strValue === "NULL" ||
+            strValue === "null" ||
+            strValue === "N/A" ||
+            strValue === "n/a") {
+          return null;
+        }
+        return parseFlexibleDate(value);
+      }
+      
+      if (t.includes("int")) return parseIntSafe(value);
+
+      return strValue === "" ? null : strValue;
+    }
+
+    function buildHeaderMap(fileHeaders, dbColNames) {
+      // header_normalizado -> header_original
+      const fileNormToOrig = new Map();
+      fileHeaders.forEach(h => fileNormToOrig.set(normalizeHeader(h), h));
+
+      // dbNorm -> dbName
+      const dbNormToDb = new Map(dbColNames.map(c => [normalizeHeader(c), c]));
+
+      const map = {};
+
+      // 1) match direto
+      for (const [fileNorm, orig] of fileNormToOrig.entries()) {
+        if (dbNormToDb.has(fileNorm)) {
+          map[dbNormToDb.get(fileNorm)] = orig;
+        }
+      }
+
+      // 2) match “parecido”
+      for (const db of dbColNames) {
+        if (map[db]) continue;
+        const dbN = normalizeHeader(db);
+
+        for (const [fileNorm, orig] of fileNormToOrig.entries()) {
+          if (fileNorm.includes(dbN) || dbN.includes(fileNorm)) {
+            map[db] = orig;
+            break;
+          }
+        }
+      }
+
+      return map;
+    }
+
+    function renderMapping(map) {
+      const names = dbCols.map(x => x.name);
+      const ok = [];
+      const miss = [];
+      names.forEach(col => (map[col] ? ok : miss).push(col));
+
+      let html = `<div class="pill">Tabela: <b>${currentTable}</b></div>
+      <div style="margin-top:10px">
+        <span class="pill ok">Casadas: ${ok.length}</span>
+        <span class="pill warn" style="margin-left:8px">Sem match: ${miss.length}</span>
+      </div>`;
+
+      html += `<table>
+        <thead><tr><th>Coluna do Banco</th><th>Tipo</th><th>Cabeçalho do CSV</th><th>Status</th></tr></thead>
+        <tbody>`;
+
+      dbCols.forEach(c => {
+        const src = map[c.name] || "";
+        const status = src ? `<span class="ok">OK</span>` : `<span class="warn">FALTANDO</span>`;
+        html += `<tr>
+          <td class="mono">${c.name}</td>
+          <td class="mono">${c.type}</td>
+          <td>${src ? `<span class="mono">${src}</span>` : `<span class="bad">(não encontrado)</span>`}</td>
+          <td>${status}</td>
+        </tr>`;
+      });
+
+      html += `</tbody></table>`;
+      $("mappingArea").innerHTML = html;
+    }
+
+    function renderPreview(rows) {
+      const take = rows.slice(0, 15);
+      const cols = dbCols.map(x => x.name);
+
+      let html = `<table><thead><tr>`;
+      cols.forEach(c => html += `<th class="mono">${c}</th>`);
+      html += `</tr></thead><tbody>`;
+
+      take.forEach(r => {
+        html += `<tr>`;
+        cols.forEach(c => html += `<td>${r[c] ?? ""}</td>`);
+        html += `</tr>`;
+      });
+
+      html += `</tbody></table>
+        <div class="small">Mostrando ${take.length} de ${rows.length} linhas (preview).</div>`;
+      $("previewArea").innerHTML = html;
+    }
+
+    async function listAllowedTables() {
+      const { data, error } = await supabase.rpc("app_list_tables");
+      if (error) throw error;
+      return data.map(x => x.table_name);
+    }
+
+    async function listColumns(tableName) {
+      const { data, error } = await supabase.rpc("app_list_columns", { p_table: tableName });
+      if (error) throw error;
+      // [{column_name, data_type, is_nullable}]
+      return data.map(x => ({ 
+        name: x.column_name, 
+        type: x.data_type,
+        isNullable: x.is_nullable === "YES" || x.is_nullable === true
+      }));
+    }
+
+    function parseCSV(file) {
+      return new Promise((resolve, reject) => {
+        Papa.parse(file, {
+          header: true,
+          skipEmptyLines: true,
+          delimiter: "", // autodetect
+          complete: (res) => {
+            if (res.errors?.length) return reject(res.errors[0]);
+            resolve(res.data);
+          },
+        });
+      });
+    }
+
+    function mapRows(rows, map) {
+      let invalidDatesCount = 0;
+      
+      // Verifica se id é serial/bigserial
+      const idColumn = dbCols.find(c => c.name === "id");
+      const isIdSerial = idColumn && (
+        idColumn.type.includes("serial") || 
+        idColumn.type.includes("bigserial")
+      );
+      
+      const result = rows.map((r, idx) => {
+        const out = {};
+        for (const col of dbCols) {
+          // Pula coluna id se for serial/bigserial (gerada automaticamente)
+          if (col.name === "id" && isIdSerial) {
+            continue;
+          }
+          
+          const srcHeader = map[col.name];
+          const raw = srcHeader ? (r[srcHeader] ?? null) : null;
+          const originalValue = raw;
+          const value = coerceValue(raw, col.type);
+          
+          // Detecta se uma data válida foi convertida para null (data inválida)
+          if (srcHeader && (col.type.includes("date") || col.type.includes("timestamp"))) {
+            if (originalValue && originalValue.trim() && value === null) {
+              invalidDatesCount++;
+              if (invalidDatesCount <= 5) { // loga apenas as primeiras 5 para não poluir
+                log(`⚠️ Linha ${idx + 1}, coluna '${col.name}': data inválida "${originalValue}" → será NULL`);
+              }
+            }
+          }
+          
+          // Só adiciona a coluna se ela foi mapeada (tem srcHeader)
+          if (srcHeader) {
+            // Para id, só inclui se tiver valor válido (não null, não vazio, não 0)
+            if (col.name === "id") {
+              if (value !== null && value !== undefined && value !== "" && value !== "0" && value !== 0) {
+                out[col.name] = value;
+              }
+              // Se for null/vazio, simplesmente não inclui (deixa o banco gerar)
+            } else {
+              out[col.name] = value;
+            }
+          }
+        }
+        return out;
+      });
+      
+      if (invalidDatesCount > 0) {
+        log(`⚠️ Total de ${invalidDatesCount} data(s) inválida(s) encontrada(s) e convertidas para NULL`);
+      }
+      
+      if (isIdSerial) {
+        log(`ℹ️ Coluna 'id' é serial/bigserial - não será incluída no mapeamento`);
+      }
+      
+      return result;
+    }
+
+    async function truncateTable(tableName) {
+      const { error } = await supabase.rpc("app_truncate_table", { p_table: tableName });
+      if (error) throw error;
+    }
+
+    async function insertInBatches(tableName, rows, batchSize = 500) {
+      let inserted = 0;
+      for (let i = 0; i < rows.length; i += batchSize) {
+        const batch = rows.slice(i, i + batchSize);
+        const batchNum = Math.floor(i / batchSize) + 1;
+        const totalBatches = Math.ceil(rows.length / batchSize);
+        
+        // VALIDAÇÃO EXTRA: Remove id de TODOS os objetos do batch antes de inserir
+        // SOLUÇÃO RADICAL: Remove id se for null, undefined, vazio, 0, ou qualquer valor "falsy"
+        const cleanedBatch = batch.map((row, rowIdx) => {
+          const cleaned = {...row};
+          
+          // SEMPRE remove id se existir e for qualquer valor "problemático"
+          if (cleaned.hasOwnProperty("id")) {
+            const idVal = cleaned.id;
+            // Remove se for: null, undefined, "", "0", 0, false, NaN, ou string vazia
+            if (idVal === null || 
+                idVal === undefined || 
+                idVal === "" || 
+                idVal === "0" || 
+                idVal === 0 ||
+                idVal === false ||
+                (typeof idVal === "string" && idVal.trim() === "") ||
+                (typeof idVal === "number" && (isNaN(idVal) || idVal <= 0))) {
+              delete cleaned.id;
+            }
+          }
+          
+          return cleaned;
+        });
+        
+        // VERIFICAÇÃO FINAL ABSOLUTA: Remove id null de QUALQUER objeto, sem exceção
+        cleanedBatch.forEach((r, idx) => {
+          if (r.hasOwnProperty("id")) {
+            const idVal = r.id;
+            // Se for null, undefined, ou qualquer valor inválido, FORÇA remoção
+            if (idVal === null || idVal === undefined || idVal === "" || idVal === "0" || idVal === 0) {
+              delete r.id;
+              if (batchNum <= 3 && idx < 3) { // loga apenas primeiros para não poluir
+                log(`🔧 Forçando remoção de 'id' inválido na linha ${i + idx + 1} do lote ${batchNum}`);
+              }
+            }
+          }
+        });
+        
+        log(`Inserindo lote ${batchNum}/${totalBatches} (linhas ${i + 1} a ${Math.min(i + batchSize, rows.length)})...`);
+        
+        // Verificação de segurança final: se ainda houver id null, remove TODOS os ids do batch
+        const stillHasNullId = cleanedBatch.some(r => r.hasOwnProperty("id") && (r.id === null || r.id === undefined));
+        if (stillHasNullId) {
+          log(`⚠️⚠️⚠️ EMERGÊNCIA: Ainda há 'id' null! Removendo TODOS os 'id' do lote ${batchNum}...`);
+          cleanedBatch.forEach(r => {
+            if (r.hasOwnProperty("id") && (r.id === null || r.id === undefined)) {
+              delete r.id;
+            }
+          });
+        }
+        
+        // DEBUG: Verifica se há id no primeiro objeto do batch
+        if (batchNum <= 2 && cleanedBatch.length > 0) {
+          const firstObj = cleanedBatch[0];
+          const hasId = firstObj.hasOwnProperty("id");
+          log(`🔍 DEBUG lote ${batchNum}: Primeiro objeto ${hasId ? 'TEM' : 'NÃO TEM'} 'id'`);
+          if (hasId) {
+            log(`🔍 DEBUG: Valor do 'id' = ${JSON.stringify(firstObj.id)} (tipo: ${typeof firstObj.id})`);
+          }
+        }
+        
+        const { data, error } = await supabase.from(tableName).insert(cleanedBatch);
+        
+        if (error) {
+          log(`ERRO no lote ${batchNum}: ${error.message}`);
+          log(`Detalhes: ${JSON.stringify(error, null, 2)}`);
+          if (error.details) log(`Detalhes adicionais: ${error.details}`);
+          if (error.hint) log(`Dica: ${error.hint}`);
+          throw new Error(`Erro no lote ${batchNum} (linhas ${i + 1}-${Math.min(i + batchSize, rows.length)}): ${error.message}`);
+        }
+        
+        inserted += batch.length;
+        log(`✅ Lote ${batchNum} inserido: ${inserted}/${rows.length} linhas`);
+      }
+    }
+
+    // UI
+    $("btnConnect").addEventListener("click", async () => {
+      $("log").value = "";
+      const url = $("supabaseUrl").value.trim();
+      const key = $("supabaseAnonKey").value.trim();
+      if (!url || !key) return alert("Preenche Supabase URL e Anon Key.");
+
+      supabase = window.supabase.createClient(url, key);
+
+      try {
+        log("Conectando...");
+        const tables = await listAllowedTables();
+        log(`Tabelas permitidas: ${tables.join(", ") || "(nenhuma)"}`);
+
+        const sel = $("tableSelect");
+        sel.innerHTML = `<option value="">— selecione —</option>` + tables.map(t => `<option value="${t}">${t}</option>`).join("");
+        sel.disabled = false;
+        $("btnLoadColumns").disabled = false;
+        $("btnParse").disabled = false;
+      } catch (e) {
+        log("ERRO: " + (e.message || JSON.stringify(e)));
+        alert("Erro ao listar tabelas. Confere se tu rodou o SQL (funções + GRANT).");
+      }
+    });
+
+    $("tableSelect").addEventListener("change", () => {
+      currentTable = $("tableSelect").value;
+      dbCols = [];
+      parsedRows = [];
+      mappedRows = [];
+      currentMap = {};
+      $("mappingArea").innerHTML = "";
+      $("previewArea").innerHTML = "";
+      $("btnPreview").disabled = true;
+      $("btnReplace").disabled = true;
+      $("btnTruncateOnly").disabled = !currentTable; // habilita se tiver tabela selecionada
+    });
+
+    $("btnLoadColumns").addEventListener("click", async () => {
+      if (!supabase) return alert("Conecta primeiro.");
+      if (!currentTable) return alert("Seleciona uma tabela.");
+
+      try {
+        log(`Carregando colunas de ${currentTable}...`);
+        dbCols = await listColumns(currentTable);
+
+        // dica: se id é bigserial, normalmente não precisa vir do CSV
+        log(`Colunas carregadas (${dbCols.length}).`);
+        $("btnTruncateOnly").disabled = false; // habilita botão de limpar tabela
+        alert("Colunas carregadas! Agora seleciona o CSV e clica em Auto-mapear.");
+      } catch (e) {
+        log("ERRO: " + (e.message || JSON.stringify(e)));
+        alert("Erro ao carregar colunas. Confere se a tabela está na whitelist.");
+      }
+    });
+
+    $("btnParse").addEventListener("click", async () => {
+      if (!supabase) return alert("Conecta primeiro.");
+      if (!currentTable) return alert("Seleciona uma tabela.");
+      if (!dbCols.length) return alert("Clica em 'Carregar colunas da tabela' primeiro.");
+
+      const f = $("fileInput").files?.[0];
+      if (!f) return alert("Seleciona um CSV.");
+
+      try {
+        log(`Lendo CSV: ${f.name}`);
+        parsedRows = await parseCSV(f);
+        log(`Linhas lidas: ${parsedRows.length}`);
+
+        const fileHeaders = Object.keys(parsedRows[0] || {});
+        const dbColNames = dbCols.map(x => x.name);
+
+        currentMap = buildHeaderMap(fileHeaders, dbColNames);
+        renderMapping(currentMap);
+
+        mappedRows = mapRows(parsedRows, currentMap);
+
+        $("btnPreview").disabled = mappedRows.length === 0;
+        $("btnReplace").disabled = mappedRows.length === 0;
+
+        log("Auto-mapeamento concluído.");
+      } catch (e) {
+        log("ERRO: " + (e.message || JSON.stringify(e)));
+        alert("Erro ao ler/mapear CSV. Vê o log.");
+      }
+    });
+
+    $("btnPreview").addEventListener("click", () => {
+      if (!mappedRows.length) return alert("Nada carregado.");
+      renderPreview(mappedRows);
+    });
+
+    $("btnReplace").addEventListener("click", async () => {
+      if (!supabase) return alert("Conecta primeiro.");
+      if (!currentTable) return alert("Seleciona uma tabela.");
+      if (!mappedRows.length) return alert("Carrega e mapeia o CSV primeiro.");
+
+      // Verifica colunas não mapeadas
+      const unmappedCols = dbCols.filter(c => !currentMap[c.name]);
+      if (unmappedCols.length > 0) {
+        const colNames = unmappedCols.map(c => c.name).join(", ");
+        const proceed = confirm(
+          `⚠️ ATENÇÃO: ${unmappedCols.length} coluna(s) não foram mapeadas:\n${colNames}\n\n` +
+          `Essas colunas serão inseridas como NULL.\n\n` +
+          `Deseja continuar mesmo assim?`
+        );
+        if (!proceed) return;
+      }
+
+      if (!confirm(`Vai LIMPAR a tabela '${currentTable}' e inserir ${mappedRows.length} linhas. Confirmar?`)) return;
+
+      try {
+        log(`TRUNCATE ${currentTable}...`);
+        await truncateTable(currentTable);
+        log("Tabela limpa.");
+
+        // Remove id se for null/undefined/vazio ou se for serial/bigserial
+        // Verifica se a coluna id é do tipo serial/bigserial
+        const idColumn = dbCols.find(c => c.name === "id");
+        const isIdSerial = idColumn && (
+          idColumn.type.includes("serial") || 
+          idColumn.type.includes("bigserial") ||
+          idColumn.type.includes("integer") // pode ser integer com default nextval
+        );
+        const isIdNotNull = idColumn && !idColumn.isNullable;
+        
+        // Avisa se id é NOT NULL mas não é serial (precisa ter valores no CSV)
+        if (idColumn && isIdNotNull && !isIdSerial) {
+          const rowsWithId = mappedRows.filter(r => r.hasOwnProperty("id") && r.id !== null && r.id !== undefined && r.id !== "" && r.id !== 0 && r.id !== "0");
+          if (rowsWithId.length === 0) {
+            const proceed = confirm(
+              `⚠️ ATENÇÃO: A coluna 'id' é NOT NULL mas não é serial.\n\n` +
+              `Nenhum valor de 'id' válido foi encontrado no CSV.\n\n` +
+              `Vou remover o 'id' de todos os objetos e deixar o banco gerar (se tiver DEFAULT/SEQUENCE).\n\n` +
+              `Se o banco não tiver DEFAULT, dará erro. Deseja continuar?`
+            );
+            if (!proceed) return;
+            // Remove id de TODOS os objetos se não houver valores válidos
+            log(`🔧 Removendo 'id' de TODOS os objetos (nenhum valor válido encontrado)`);
+            mappedRows = mappedRows.map(r => {
+              const copy = {...r};
+              delete copy.id;
+              return copy;
+            });
+          } else {
+            log(`ℹ️ Coluna 'id' é NOT NULL: ${rowsWithId.length}/${mappedRows.length} linhas têm 'id' válido`);
+            // Remove id apenas dos objetos que não têm valor válido
+            mappedRows = mappedRows.map(r => {
+              const copy = {...r};
+              if (copy.hasOwnProperty("id")) {
+                const idVal = copy.id;
+                if (idVal === null || idVal === undefined || idVal === "" || idVal === 0 || idVal === "0") {
+                  delete copy.id;
+                }
+              }
+              return copy;
+            });
+          }
+        }
+        
+        // FORÇA REMOÇÃO DO ID: Remove id de TODOS os objetos, independente do valor
+        // Se o id for serial, sempre remove. Se não for serial mas for null/vazio, também remove.
+        mappedRows = mappedRows.map((r, idx) => {
+          const copy = {...r};
+          
+          // SEMPRE remove id se:
+          // 1. For serial/bigserial (gerado automaticamente) - SEMPRE remove
+          // 2. For null, undefined, ou string vazia
+          // 3. For 0 ou "0" (geralmente indica ausência de valor)
+          if (copy.hasOwnProperty("id")) {
+            const idValue = copy.id;
+            // Se for serial, SEMPRE remove (não importa o valor)
+            if (isIdSerial) {
+              delete copy.id;
+            } 
+            // Se não for serial mas for inválido, também remove
+            else if (idValue === null || 
+                     idValue === undefined || 
+                     idValue === "" || 
+                     idValue === "0" || 
+                     idValue === 0 ||
+                     (typeof idValue === "string" && idValue.trim() === "")) {
+              delete copy.id;
+            }
+          }
+          
+          // Remove propriedades undefined/null que não foram mapeadas
+          Object.keys(copy).forEach(key => {
+            if (copy[key] === undefined) delete copy[key];
+          });
+          
+          return copy;
+        });
+        
+        // Validação final ABSOLUTA: verifica se ainda há algum id null e remove TODOS
+        const nullIds = mappedRows.filter(r => r.hasOwnProperty("id") && (r.id === null || r.id === undefined || r.id === "" || r.id === 0 || r.id === "0"));
+        if (nullIds.length > 0) {
+          log(`⚠️⚠️⚠️ CRÍTICO: ${nullIds.length} objeto(s) ainda têm 'id' null/inválido! Removendo FORÇADAMENTE de TODOS...`);
+          mappedRows = mappedRows.map(r => {
+            const copy = {...r};
+            if (copy.hasOwnProperty("id")) {
+              const idVal = copy.id;
+              // Remove se for qualquer valor inválido
+              if (idVal === null || 
+                  idVal === undefined || 
+                  idVal === "" || 
+                  idVal === 0 || 
+                  idVal === "0" ||
+                  (typeof idVal === "string" && idVal.trim() === "")) {
+                delete copy.id;
+              }
+            }
+            return copy;
+          });
+          
+          // Verificação final: se AINDA houver id null, remove de TODOS sem exceção
+          const stillNull = mappedRows.filter(r => r.hasOwnProperty("id") && (r.id === null || r.id === undefined));
+          if (stillNull.length > 0) {
+            log(`🔧🔧🔧 REMOÇÃO TOTAL: Removendo 'id' de TODOS os ${mappedRows.length} objetos (medida de emergência)`);
+            mappedRows = mappedRows.map(r => {
+              const copy = {...r};
+              delete copy.id; // Remove SEMPRE, sem verificar
+              return copy;
+            });
+          }
+        }
+        
+        // Log informativo
+        if (isIdSerial) {
+          log("ℹ️ Coluna 'id' detectada como serial/bigserial - será gerada automaticamente pelo banco");
+        }
+        
+        // Conta quantos objetos têm id vs quantos não têm
+        const withId = mappedRows.filter(r => r.hasOwnProperty("id") && r.id !== null && r.id !== undefined).length;
+        const withoutId = mappedRows.length - withId;
+        log(`ℹ️ Após limpeza: ${withId} objetos com 'id' válido, ${withoutId} sem 'id' (será gerado pelo banco)`);
+
+        // Validação: verifica se há dados para inserir
+        if (mappedRows.length === 0) {
+          throw new Error("Nenhum dado válido para inserir após o mapeamento.");
+        }
+
+        // Mostra preview da primeira linha para debug
+        log(`Preview primeira linha: ${JSON.stringify(mappedRows[0], null, 2)}`);
+
+        log("Inserindo em lotes...");
+        await insertInBatches(currentTable, mappedRows, 500);
+
+        log("✅ Finalizado com sucesso.");
+        alert("Importação concluída!");
+      } catch (e) {
+        const errorMsg = e.message || JSON.stringify(e);
+        log("═══════════════════════════════════════");
+        log("ERRO DETALHADO:");
+        log(errorMsg);
+        if (e.details) log(`Detalhes: ${e.details}`);
+        if (e.hint) log(`Dica: ${e.hint}`);
+        if (e.code) log(`Código: ${e.code}`);
+        log("═══════════════════════════════════════");
+        
+        let alertMsg = "Erro ao inserir dados.\n\n";
+        alertMsg += `Mensagem: ${errorMsg}\n\n`;
+        alertMsg += "Possíveis causas:\n";
+        alertMsg += "• RLS (Row Level Security) bloqueando inserção\n";
+        alertMsg += "• Formato incorreto de data/número\n";
+        alertMsg += "• Coluna obrigatória sem valor\n";
+        alertMsg += "• Tipo de dado incompatível\n\n";
+        alertMsg += "Verifique os logs para mais detalhes.";
+        alert(alertMsg);
+      }
+    });
+
+    $("btnTruncateOnly").addEventListener("click", async () => {
+      if (!supabase) return alert("Conecta primeiro.");
+      if (!currentTable) return alert("Seleciona uma tabela.");
+
+      if (!confirm(`⚠️ ATENÇÃO: Vai REMOVER TODAS as linhas da tabela '${currentTable}'.\n\nEsta ação não pode ser desfeita!\n\nDeseja continuar?`)) return;
+
+      try {
+        log(`TRUNCATE ${currentTable}...`);
+        await truncateTable(currentTable);
+        log("✅ Tabela limpa com sucesso! Todas as linhas foram removidas.");
+        alert("Tabela limpa com sucesso!");
+      } catch (e) {
+        const errorMsg = e.message || JSON.stringify(e);
+        log("═══════════════════════════════════════");
+        log("ERRO ao limpar tabela:");
+        log(errorMsg);
+        if (e.details) log(`Detalhes: ${e.details}`);
+        if (e.hint) log(`Dica: ${e.hint}`);
+        log("═══════════════════════════════════════");
+        
+        alert(`Erro ao limpar tabela:\n\n${errorMsg}\n\nVerifique os logs para mais detalhes.`);
+      }
+    });
+    })();
+  </script>
+</body>
+</html>
